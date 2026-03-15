@@ -203,6 +203,9 @@ async fn main() {
     let n_args = args.len();
     if n_args < 2 {
         println!("Usage: {} <url> [options]", args[0]);
+        println!("-n\t: Number of parallel downloads. Default: {}", N_PARALLEL_DOWNLOADS);
+        println!("-o\t: Output file name. Default: from URL or \'{}\'", OUTPUT_FILENAME);
+        println!("-r\t: Referer header for requests. Useful if server filters requests based on it. Default: \'\'");
     }
 
     let url = &args[1];
