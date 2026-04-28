@@ -1,7 +1,8 @@
 mod error;
 mod utils;
 
-use std::env;
+use std::collections::HashMap;
+use std::{env, vec};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::fs::{self, File};
@@ -9,15 +10,48 @@ use std::io::{self, Write, BufReader, BufWriter};
 use std::process::{Command, Stdio};
 use std::path::PathBuf;
 
+use aes::Aes128;
+use cbc::Decryptor;
+use cipher::block_padding::Pkcs7;
+use cipher::{BlockModeDecrypt, KeyIvInit};
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderValue};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, Mutex};
 use tokio::task::JoinSet;
 use m3u8_rs::Playlist;
 use url::Url;
 
 use crate::error::{AppErr, AppRes};
-use crate::utils::{get_prog_bar};
+use crate::utils::{get_nearest_value, get_prog_bar};
+
+struct KeyCache {
+    map: HashMap<String, [u8; 16]>
+}
+
+impl KeyCache {
+    fn new() -> Self {
+        Self { 
+            map: HashMap::new()
+        }
+    }
+
+    async fn get(&mut self, uri: &str, client: &reqwest::Client) -> AppRes<[u8; 16]> {
+        if let Some(key) = self.map.get(uri) {
+            return Ok(*key);
+        }
+
+        let resp = client.get(uri)
+            .send().await?
+            .bytes().await?;
+
+        let key = normalize_key(resp.to_vec())?;
+
+        self.map.insert(String::from(uri), key);
+        Ok(key)
+    }
+}
+
+type SharedKeyCahce = Arc<Mutex<KeyCache>>;
 
 const OUTPUT_FILENAME: &str = "Downloaded.mp4";
 const N_PARALLEL_DOWNLOADS: usize = 12;
@@ -36,6 +70,23 @@ fn create_tmp_dir() -> AppRes<PathBuf> {
     Ok(tmp_dir_path)
 }
 
+fn normalize_key(bytes: Vec<u8>) -> AppRes<[u8; 16]> {
+    if bytes.len() == 16 {
+        return Ok(bytes.try_into().unwrap());
+    }
+    Err(AppErr::Other(String::from("Can't noramlize encryption key.")))
+}
+
+fn decrypt_aes128_cbc(data: Vec<u8>, key: &[u8; 16], iv: &[u8; 16]) -> AppRes<Vec<u8>> {
+    let cihper = Decryptor::<Aes128>::new(key.into(), iv.into());
+    let mut buf = data.clone();
+    let decrypted = cihper
+        .decrypt_padded::<Pkcs7>(&mut buf)  // Pkcs7 is also fine?
+        .map_err(|_| AppErr::Other(String::from("Decryption failed.")))?;
+
+    Ok(decrypted.to_vec())
+}
+
 async fn download_hls_vid(
     url: &str,
     n_parallel_downloads: usize,
@@ -50,11 +101,16 @@ async fn download_hls_vid(
 
     let mut def_headers = HeaderMap::new();
     def_headers.insert("Referer", HeaderValue::from_str(referer.as_str()).unwrap());
+    def_headers.insert("User-Agent", HeaderValue::from_str("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36").unwrap());
+    def_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
+    def_headers.insert("Accept-Language", HeaderValue::from_str("en-GB,en;q=0.6").unwrap());
 
     let client = Arc::new(Client::builder()
         .default_headers(def_headers)
         .build()?);
     let tmp_dir_path = create_tmp_dir()?;
+
+    println!("{referer} {}", url.as_str());
 
     // ---
     println!("> Downloading and parsing M3U8 ...");
@@ -68,6 +124,43 @@ async fn download_hls_vid(
         Playlist::MediaPlaylist(p) => p,
         _ => return Err(AppErr::User(String::from("Media playlist is required.")))
     };
+
+    // ---
+    println!("> Preparing things...");
+
+    let media_seq = playlist.media_sequence;
+    
+    let key_cache: SharedKeyCahce = Arc::new(Mutex::new(KeyCache::new()));  // tbh, we don't need it
+    
+    let mut keys: Vec<(usize, Option<([u8; 16], Option<[u8; 16]>)>)> = vec![];
+    for (i, seg) in playlist.segments.iter().enumerate() {
+        if let Some(key) = &seg.key {
+            match key.method {
+                m3u8_rs::KeyMethod::AES128 => {
+                    let key_uri = key.uri.as_ref().ok_or(AppErr::Other(String::from("Missing key URI.")))?;
+                    let key_bytes = {
+                        let mut cache = key_cache.lock().await;
+                        cache.get(key_uri, &client).await?
+                    };
+
+                    let iv: Option<[u8; 16]> = if let Some(iv_) = &key.iv {  // TODO: verify if logic is correct
+                        if iv_.len() != 16 { return Err(AppErr::Other(String::from("Invalid IV length."))) };
+                        Some(iv_.as_bytes().try_into().unwrap())  // TODO: proper error handling
+                    } else {
+                        None
+                    };
+
+                    keys.push((i, Some((key_bytes, iv))));
+                }
+                m3u8_rs::KeyMethod::None => {
+                    keys.push((i, None));
+                }
+                _ => return Err(AppErr::Other(String::from("Unknow chunk encryption!")))
+            }
+        }
+    }
+
+    let shared_keys = Arc::new(keys);
 
     // ---
     println!("> Starting download ..."); 
@@ -99,8 +192,9 @@ async fn download_hls_vid(
     let n_chunks_ = playlist.segments.len();
     let n_chunks_downloaded_ = Arc::new(AtomicUsize::new(0));
 
-    for (i, segment) in playlist.segments.iter().enumerate() {
+    for (i, segment) in playlist.segments.into_iter().enumerate() {
         let client = Arc::clone(&client);
+        let shared_keys = Arc::clone(&shared_keys);
         let sem = Arc::clone(&sem);
         let n_chunks_downloaded_ = Arc::clone(&n_chunks_downloaded_);
 
@@ -112,12 +206,26 @@ async fn download_hls_vid(
         set.spawn(async move {
             let _permit = sem.acquire().await.unwrap();
 
-            let resp = client.get(ts_url)
+            let mut data = client.get(ts_url)
                 .send().await?
-                .bytes().await?;
+                .bytes().await?
+                .to_vec();
+
+            if let Some((key, iv)) = get_nearest_value(&shared_keys, i).flatten() {
+                let seq = media_seq + i as u64;
+                let iv_bytes: [u8; 16] = if let Some(iv_) = &iv {
+                    *iv_
+                } else {
+                    let mut iv = [0u8; 16];
+                    iv[8..].copy_from_slice(&seq.to_be_bytes());
+                    iv
+                };
+
+                data = decrypt_aes128_cbc(data, &key, &iv_bytes)?;
+            }
 
             let mut file = File::create(&ts_path)?;
-            file.write_all(&resp)?;
+            file.write_all(&data)?;
 
             n_chunks_downloaded_.fetch_add(1, Ordering::SeqCst);
 
