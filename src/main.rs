@@ -8,12 +8,14 @@ use std::fs::{self, File};
 use std::io::{self, Write, BufReader, BufWriter};
 use std::process::{Command, Stdio};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use m3u8_rs::Playlist;
+use tokio::time;
 use url::Url;
 use clap::Parser;
 
@@ -21,14 +23,15 @@ use crate::encryption::{decrypt_aes128_cbc, get_nearest_value, new_shared_key_ca
 use crate::error::{AppErr, AppRes};
 use crate::utils::{create_tmp_dir, get_prog_bar};
 
-const OUTPUT_FILENAME: &str = "Downloaded.mp4";
-const N_PARALLEL_DOWNLOADS: usize = 8;
+const OUTPUT_FILENAME: &str = "downloaded.mp4";
 
 async fn download_hls_vid(
     url: &str,
     n_parallel_downloads: usize,
     out_file_path: Option<String>,
-    headers_file_path: Option<String>
+    headers_file_path: Option<String>,
+    max_tries: usize,
+    retry_delay: Duration
 ) -> AppRes<()> {
     // url
     let Ok(url) = Url::parse(url) else {
@@ -172,35 +175,56 @@ async fn download_hls_vid(
 
         let seg_url = url.join(&segment.uri)?;
         
-        let seg_filename = format!("seg{:04}.{}", i, ext);
+        let seg_filename = format!("seg{i:04}.{ext}");
         let seg_path = tmp_dir_path.join(&seg_filename);
         
         set.spawn(async move {
             let _permit = sem.acquire().await.unwrap();
 
-            let res = client.get(seg_url.clone()).send().await?;
+            let mut last_err: Option<AppErr> = None;
 
-            let status = res.status();
-            let data = res.bytes().await?.to_vec();
+            for attempt in 0..max_tries {
+                let res: AppRes<Vec<u8>> = async {
+                    let res = client.get(seg_url.clone()).send().await?;
 
-            if !status.is_success() {
-                return Err(AppErr::Other(format!(
-                    "Segment {i}: HTTP {status}, first bytes: {:?}",
-                    &data[..data.len().min(64)]
-                )));
+                    let status = res.status();
+                    let data = res.bytes().await?.to_vec();
+
+                    if !status.is_success() {
+                        return Err(AppErr::Other(format!(
+                            "Segment {i}: HTTP {status}, first bytes: {:?}",
+                            &data[..data.len().min(64)]
+                        )));
+                    }
+                    
+                    let data = match get_nearest_value(&keys, i).flatten() {
+                        Some((key, iv)) => decrypt_aes128_cbc(data, &key, &iv)?,
+                        None => data
+                    };
+
+                    Ok(data)
+                }.await;
+
+                match res {
+                    Ok(data) => {
+                        let mut file = File::create(&seg_path)?;
+                        file.write_all(&data)?;
+
+                        n_segments_done.fetch_add(1, Ordering::SeqCst);
+
+                        return Ok::<_, AppErr>((i, seg_filename));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+
+                        if attempt + 1 < MAX_TRIES {
+                            time::sleep(retry_delay).await;
+                        }
+                    }
+                }
             }
-            
-            let data = match get_nearest_value(&keys, i).flatten() {
-                Some((key, iv)) => decrypt_aes128_cbc(data, &key, &iv)?,
-                None => data
-            };
 
-            let mut file = File::create(&seg_path)?;
-            file.write_all(&data)?;
-
-            n_segments_done.fetch_add(1, Ordering::SeqCst);
-
-            Ok::<_, AppErr>((i, seg_filename))
+            Err(last_err.unwrap())
         });
     }
     
@@ -281,6 +305,10 @@ async fn download_hls_vid(
 }
 
 // --- main
+const N_PARALLEL_DOWNLOADS: usize = 8;
+const MAX_TRIES: usize = 3;
+const RETRY_DELAY: u64 = 2;  // seconds
+
 #[derive(Parser, Debug)]
 #[command(about = "Parallel HLS downloader")]
 struct Args {
@@ -289,11 +317,17 @@ struct Args {
     #[arg(short = 'n', default_value_t = N_PARALLEL_DOWNLOADS)]
     n_parallel_downloads: usize,
     
-    #[arg(short = 'o')]
+    #[arg(short = 'o', long)]
     out: Option<String>,
     
-    #[arg(short = 'h')]
+    #[arg(short = 'd', long)]
     headers: Option<String>,
+    
+    #[arg(short = 't', long, default_value_t = MAX_TRIES)]
+    max_tries: usize,
+
+    #[arg(short = 'r', long, default_value_t = RETRY_DELAY)]
+    retry_delay: u64,
 }
 
 #[tokio::main]
@@ -304,7 +338,9 @@ async fn main() {
         args.url.as_str(),
         args.n_parallel_downloads,
         args.out,
-        args.headers
+        args.headers,
+        args.max_tries,
+        Duration::from_secs(args.retry_delay)
     ).await {
         println!("Error: {}", err);
     } else {
