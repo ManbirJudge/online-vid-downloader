@@ -1,9 +1,10 @@
 mod error;
 mod utils;
 mod encryption;
+mod progress;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+// use std::sync::atomic::{AtomicUsize, Ordering};
 use std::fs::{self, File};
 use std::io::{self, Write, BufReader, BufWriter};
 use std::process::{Command, Stdio};
@@ -21,7 +22,8 @@ use clap::Parser;
 
 use crate::encryption::{decrypt_aes128_cbc, get_nearest_value, new_shared_key_cache};
 use crate::error::{AppErr, AppRes};
-use crate::utils::{create_tmp_dir, get_prog_bar};
+use crate::progress::ChunkBar;
+use crate::utils::{create_tmp_dir};
 
 const OUTPUT_FILENAME: &str = "downloaded.mp4";
 
@@ -157,21 +159,19 @@ async fn download_hls_vid(
         }
     }
 
-    print!("{} {}%", get_prog_bar(40, 0., None), 0i32);
-
     let ext = if has_init_file { "m4s" } else { "ts" };
     
     let mut set = JoinSet::new();
     let sem = Arc::new(Semaphore::new(n_parallel_downloads));
 
     let n_segments = playlist.segments.len();
-    let n_segments_done = Arc::new(AtomicUsize::new(0));
+    let bar = ChunkBar::new(n_segments as u64);
 
     for (i, segment) in playlist.segments.into_iter().enumerate() {
         let client = Arc::clone(&client);
         let keys = Arc::clone(&keys);
         let sem = Arc::clone(&sem);
-        let n_segments_done = Arc::clone(&n_segments_done);
+        let bar = bar.clone();
 
         let seg_url = url.join(&segment.uri)?;
         
@@ -210,7 +210,8 @@ async fn download_hls_vid(
                         let mut file = File::create(&seg_path)?;
                         file.write_all(&data)?;
 
-                        n_segments_done.fetch_add(1, Ordering::SeqCst);
+                        bar.add_bytes(data.len() as u64);
+                        bar.chunk_done();
 
                         return Ok::<_, AppErr>((i, seg_filename));
                     }
@@ -231,13 +232,11 @@ async fn download_hls_vid(
     let mut downloaded_files = Vec::new();
 
     while let Some(res) = set.join_next().await {
-        let prog = n_segments_done.load(Ordering::SeqCst) as f32 / n_segments as f32;
-        print!("\r{} {}%", get_prog_bar(40, prog, None), (prog * 100.).floor() as i32);
-        std::io::stdout().flush()?;
-
         downloaded_files.push(res??);
     }
     print!("\n");
+
+    bar.pb.finish();
 
     // ---
     println!("> Concatenating ...");

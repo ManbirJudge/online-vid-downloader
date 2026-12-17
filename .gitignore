@@ -1,7 +1,6 @@
-lab/
+tmp*
+*.mp4
+tmp/
 
 target/
 Cargo.lock
-
-*.mp4
-tmp/
