@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use indicatif::HumanBytes;
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use tokio::sync::Semaphore;
@@ -36,7 +37,7 @@ async fn download_hls_vid(
     retry_delay: Duration
 ) -> AppRes<()> {
     // url
-    let Ok(url) = Url::parse(url) else {
+    let Ok(mut url) = Url::parse(url) else {
         return Err(AppErr::User(String::from("Invalid URL.")));
     };
 
@@ -72,14 +73,64 @@ async fn download_hls_vid(
     // playlist
     println!("> Downloading and parsing M3U8 ...");
 
-    let resp = client.get(url.as_str())
+    let res = client.get(url.as_str())
         .send().await?
         .bytes().await?;
     
-    let playlist = m3u8_rs::parse_playlist_res(&resp)?;
+    let playlist = m3u8_rs::parse_playlist_res(&res)?;
     let playlist = match playlist {
         Playlist::MediaPlaylist (p) => p,
-        Playlist::MasterPlaylist(_) => return Err(AppErr::User(String::from("Master playlists not supported.")))
+        Playlist::MasterPlaylist(p) => {
+            for (i, variant) in p.variants.iter().enumerate() {
+                let var_url = url.join(&variant.uri)?;
+
+                print!("{}. {} ",
+                    i + 1,
+                    var_url.path_segments().and_then(|x| x.last()).unwrap_or("-"),
+                );
+                if let Some(res) = variant.resolution {
+                    print!("| {}x{} ", res.width, res.height);
+                }
+                println!("| {}/s", HumanBytes(variant.bandwidth));
+            }
+
+            let mut input = String::new();
+            let mut selected = p.variants.len() - 1;
+            loop {
+                print!("Choose a variant to download (default={selected}): ");
+                let _ = io::stdout().flush();
+                io::stdin().read_line(&mut input)?;
+
+                if input.trim().is_empty() {
+                    break;
+                }
+
+                if let Ok(n) = input.trim().parse::<usize>() {
+                    if n > p.variants.len() {
+                        println!("Invalid!!!");
+                        continue;
+                    }
+
+                    selected = n - 1;
+                    break;
+                }
+            }
+
+            // ---
+            url = url.join(&p.variants.get(selected).unwrap().uri)?;
+            
+            let res = client.get(url.as_str())
+                .send().await?
+                .bytes().await?;
+
+            // ---
+            let playlist = m3u8_rs::parse_playlist_res(&res)?;
+
+            match playlist {
+                Playlist::MediaPlaylist (p) => p,
+                Playlist::MasterPlaylist(_) => return Err(AppErr::User(String::from("Found master playlist inside master playlist")))
+            }
+        }
     };
 
     let media_seq = playlist.media_sequence;
