@@ -1,3 +1,8 @@
-# Online Video Downlaoder
+# Online Video Downloader
 ## TODOs
-- **Important:** Allow to specify custom headers.
+- Retries (queueing)
+- Resume-bility
+- Better progress
+- Better temporary files
+- Better encryption (architecture)
+- Media playlists

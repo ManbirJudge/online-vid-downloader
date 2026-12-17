@@ -1,3 +1,7 @@
+use std::{fs, path::PathBuf};
+
+use crate::error::AppRes;
+
 // progress bar
 pub(crate) struct ProgBarStyle {
     cap: char,
@@ -31,13 +35,18 @@ pub(crate) fn get_prog_bar(width: usize, prog: f32, style: Option<ProgBarStyle>)
     format!("{}{filled}{empty}{}", style.cap, style.cap)
 }
 
-// ---
-pub(crate) fn get_nearest_value<T: Clone>(data: &[(usize, T)], i: usize) -> Option<T> {
-    let idx = data.partition_point(|&(key, _)| key <= i);
+// temporary files
+const TMP_DIR_NAME: &str = "tmp";
 
-    if idx == 0 {
-        None
-    } else {
-        Some(data[idx - 1].1.clone())
+pub(crate) fn create_tmp_dir() -> AppRes<PathBuf> {
+    let tmp_dir_path = PathBuf::from(TMP_DIR_NAME);
+    if tmp_dir_path.exists() {
+        if tmp_dir_path.is_dir() {
+            fs::remove_dir_all(&tmp_dir_path)?;
+        } else {
+            fs::remove_file(&tmp_dir_path)?;
+        }
     }
+    fs::create_dir(&tmp_dir_path)?;
+    Ok(tmp_dir_path)
 }
